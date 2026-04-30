@@ -1,0 +1,57 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: wp
+      POSTGRES_PASSWORD: wp
+      POSTGRES_DB: wp
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wp"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  bot:
+    build: .
+    command: ["python", "-m", "wp.cli", "bot"]
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  parser:
+    build: .
+    command: ["python", "-m", "wp.cli", "parser"]
+    env_file: .env
+    volumes:
+      - ${SCUM_LOG_DIR:-./scum-logs}:${SCUM_LOG_DIR:-./scum-logs}:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  processor:
+    build: .
+    command: ["python", "-m", "wp.cli", "processor"]
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  delivery:
+    build: .
+    command: ["python", "-m", "wp.cli", "delivery"]
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:

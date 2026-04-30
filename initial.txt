@@ -1,0 +1,194 @@
+es un Senior Backend Engineer. Implementa el sistema completo de Welcome Pack (WP) sin romper nada existente.
+
+OBJETIVO:
+Construir un sistema completo de onboarding + redeem + entrega diferida del WP que conecta SCUM ↔ Discord usando un token único "welcomepackXXXX".
+
+================================================================================
+1. ENTRADA EN SCUM
+================================================================================
+
+- El usuario entra al servidor SCUM.
+- El sistema detecta al jugador (steam_id + server_id) y lo almacena en la db
+
+- El servidor envía un mensaje automático en el chat del juego:
+
+  "Conéctate a nuestro Discord para continuar el proceso de Welcome Pack"
+  
+  este mensaje no esta relacionado con ningun evento disparado por la entrada del
+  player, esta configurado en el ini del servidor.
+
+================================================================================
+2. CONEXIÓN A DISCORD
+================================================================================
+
+- El usuario entra al servidor de Discord del proyecto.
+- El bot detecta el usuario (discord_user_id).
+
+================================================================================
+3. GENERACIÓN DEL TOKEN WP
+================================================================================
+
+- El usuario entra al canal WP y hace click en el botón WP.
+- El bot genera un token único:
+  formato: welcomepackXXXXXXXX (las X son placeholder de sufijo variable 
+  alfanumérico (letras y números), no texto literal.)
+
+- Se guarda en base de datos:
+  - discord_user_id
+  - status = "unused"
+  - created_at
+
+- El bot envía mensaje privado al usuario en Discord con el token:
+
+  "Bienvenido a #Servidor.
+   Introduce este código en el chat del servidor SCUM para recibir tu Welcome Pack:
+
+   welcomepackXXXXXXXX"
+
+================================================================================
+4. USO DEL TOKEN EN SCUM
+================================================================================
+
+- El usuario escribe el token en el chat del servidor SCUM:
+  welcomepackXXXXXXXX
+
+================================================================================
+5. INGESTIÓN DESDE LOGS (NO EVENTOS DIRECTOS)
+================================================================================
+
+- Un parser lee los logs de SCUM.
+- Si el mensaje NO es WP → se ignora o se envía al sistema de chat.
+- Si el mensaje ES WP:
+
+  Se inserta en base de datos:
+
+  TABLE: wp_events
+  {
+    steam_id: "...",
+    server_id: "...",
+    message: "welcomepackXXXXXXXX",
+    status: "pending",
+    created_at: NOW(),
+    locked_at: NULL
+  }
+
+================================================================================
+6. WORKER DE PROCESAMIENTO (IDEMPOTENTE + RECUPERABLE)
+================================================================================
+
+El worker procesa eventos de forma segura:
+
+A) Selección con recuperación automática:
+   WHERE status = 'pending'
+      OR (status = 'processing' AND locked_at < NOW() - INTERVAL 5 MINUTE)
+
+   Usar:
+   FOR UPDATE SKIP LOCKED
+
+B) Lock del evento:
+   UPDATE wp_events
+   SET status = 'processing',
+       locked_at = NOW()
+
+C) Lookup del token:
+   - Buscar en wp_tokens
+   - Obtener discord_user_id
+   - Si no existe → marcar event = failed
+
+D) Validación:
+   - Si token.status == "used" → marcar event = duplicate
+   - Si token.status == "unused" → continuar
+
+E) Consumo atómico del token:
+   UPDATE wp_tokens
+   SET status = 'used',
+       assigned_steam_id = steam_id,
+       claimed_server_id = server_id,
+       claimed_at = NOW()
+   WHERE token = message
+   AND status = 'unused'
+
+   Si rows_affected == 0 → duplicate → terminar
+
+F) Binding final:
+   - vincular discord_user_id ↔ steam_id
+
+G) Finalización del evento:
+   UPDATE wp_events
+   SET status = 'done'
+   WHERE id = event.id
+
+================================================================================
+7. ENTREGA DEL WELCOME PACK (WP) CON TEMPORIZADOR
+================================================================================
+
+Una vez el worker completa el binding:
+
+- discord_user_id ↔ steam_id
+- token marcado como "used"
+
+NO se entrega el WP inmediatamente.
+
+--------------------------------------------------------------------------------
+PASO 1: NOTIFICACIÓN EN EL JUEGO
+--------------------------------------------------------------------------------
+
+Enviar mensaje en SCUM:
+
+"Tu Welcome Pack será entregado en 5 minutos.
+Por favor, muévete a un lugar seguro y abierto donde nadie pueda arrebatártelo."
+
+--------------------------------------------------------------------------------
+PASO 2: CREACIÓN DE ENTREGA PROGRAMADA
+--------------------------------------------------------------------------------
+
+Se crea registro en:
+
+TABLE: wp_deliveries
+{
+  steam_id: "...",
+  server_id: "...",
+  status: "programado",
+  entregar_en: NOW() + INTERVAL 5 MINUTE,
+  created_at: NOW()
+}
+
+--------------------------------------------------------------------------------
+PASO 3: WORKER DE ENTREGA (SCHEDULER)
+--------------------------------------------------------------------------------
+
+Worker continuo:
+
+SELECT * FROM wp_deliveries
+WHERE status = 'programado'
+AND entregar_en <= NOW()
+
+--------------------------------------------------------------------------------
+PASO 4: ENTREGA DEL WP
+--------------------------------------------------------------------------------
+
+- Ejecutar recompensa en SCUM para el steam_id
+- Marcar:
+
+  status = "entregado"
+  entregado_en = NOW()
+
+--------------------------------------------------------------------------------
+PASO 5: CONFIRMACIÓN FINAL
+--------------------------------------------------------------------------------
+
+Enviar mensaje en el juego:
+
+"Tu Welcome Pack ha sido entregado correctamente."
+
+================================================================================
+REGLAS GLOBALES DEL SISTEMA
+================================================================================
+
+- El token es de un solo uso
+- El sistema es idempotente
+- No hay duplicados de recompensas
+- Los eventos sobreviven a reinicios (DB-driven)
+- locked_at permite recuperación automática
+- El worker puede ejecutarse en múltiples instancias de forma segura
+- El temporizador de 5 minutos es server-side (no cliente)  corre eso y dame todo lo que te de
